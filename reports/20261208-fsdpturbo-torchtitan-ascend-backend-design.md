@@ -73,10 +73,25 @@
 ```
 
 ### 3.1 底座层 `backend.py` 的核心职责
-1. **统一特性目录（`FSDPTurboFeature`）**：每个接入的特性在底座注册 `name`、`channel`（`override` / `hook` / `parallelism`）、`target` 和 `description`，外部可通过 `list_features()` 统一查询。
-2. **严格懒加载与友好报错（`load_symbol`）**：普通导入 `torchtitan_ascend.extensions.fsdp_turbo` 不导入 `fsdp_turbo`、不触发硬件初始化；仅在实际 `.build()` 构造时按需加载。缺失 `fsdp_turbo` 时抛出带安装指引的 `RuntimeError`，若是 `fsdp_turbo` 内部缺失其他依赖则原样透传不掩盖。
-3. **动态能力自检（替代脆弱的 SHA256 绑定）**：使用 `inspect.signature` 动态检查当前安装的 `FSDPTurbo` 支持哪些参数。用户显式配置了新参数但旧版不支持时**立刻报错提示升级**（绝不静默吞掉参数）；仅使用默认值时平滑兼容旧版。
-4. **原生 NPU 流桥接（严禁 `transfer_to_npu`）**：`FSDPTurbo` 内部通过 `torch.accelerator.Stream()` 创建 H2D/D2H 专用流。从 `torchtitan-ascend` 入口启动时未走 `FSDPTurbo` 脚手架，直接调用会触发 `AttributeError`。底座在检测到参数位于 `npu` 时显式调用 `set_accelerator_compatible(fallback_module=torch.get_device_module("npu"))`，仅代理缺失的 NPU 流/分配器接口，**避免空参调用偷偷触发 `transfer_to_npu` 全局劫持**，守住 `torchtitan-ascend` 的架构约束。
+
+`backend.py` 将所有与具体特性解耦的公共能力收口在进程级单例 `FSDPTurboBackend` 中，避免后续每接入一个新特性都重复编写加载、兼容和硬件桥接胶水：
+
+1. **统一特性目录与注册表（`FSDPTurboFeature`）**
+   - 每个接入的特性在模块定义时通过 `get_backend().register_feature(...)` 登记 `name`、`channel`（`override` / `hook` / `parallelism`）、`target`（TorchTitan `--override` 激活路径）与 `description`，内置重名冲突校验；外部可通过 `list_features()` 统一查询当前后端支持的所有特性及启用方式。
+2. **细粒度按需懒加载（Lazy Loading，`load_symbol`）**
+   - **不提前导入、不整库加载**：普通 `import torchtitan_ascend.extensions.fsdp_turbo` 时完全不触发 `import fsdp_turbo`，也不初始化任何 NPU/通信资源；只有真正走到 `.build()` 构造对应组件时，才按需精确导入目标子模块的类（例如启用 Swap Optimizer 时仅加载 `fsdp_turbo.memory.swap_optimizer.swap_optimizer.AdamWSwap`，不会拉入 `FSDPTurbo` 里的量化、TP/EP/CP、模型定义或 Trainer 等无关重模块及其额外依赖）。
+   - **对其他模型零影响 & 精准报错**：环境未安装 `FSDPTurbo` 时不影响其他模型的正常训练；仅当用户显式启用某特性却缺少顶层 `fsdp_turbo` 包时，抛出带安装指引的 `RuntimeError`（若 `fsdp_turbo` 内部缺少其他第三方依赖则原样透传，不掩盖真实错误）。
+3. **动态能力自检（解耦双仓发布节奏）**
+   - **背景**：`torchtitan-ascend` 与 `FSDPTurbo` 属于两个独立迭代发版的仓库，不同容器镜像中安装的 `FSDPTurbo` 版本往往新旧不一（例如旧版 `AdamWSwap` 仅支持 `mem_fraction_static`，新版新增了 `resident_states_ratio`、`chunk_numel`、`prefetch_states_to_device()` 等优化能力）。
+   - **实现机制**：摒弃此前写死单个 commit 文件 SHA256 哈希的脆弱校验，改用 `inspect.signature(cls.__init__)` 与 `hasattr` 在构造期动态探测已安装版本的实际能力：
+     - 已安装新版支持该参数 → 全量透传；
+     - 已安装旧版不支持某新参数，但用户未修改（保持默认值）→ 自动剔除该参数，实现**对旧版容器的平滑兼容**；
+     - 已安装旧版不支持某新参数，且用户显式配置了非默认值 → **立刻报错提示升级 `FSDPTurbo`**，绝不静默丢弃配置导致用户误以为特性已生效。
+4. **原生 NPU 流与分配器桥接（严禁触发 `transfer_to_npu`）**
+   - **背景**：`AdamWSwap` 内部需要通过 `torch.accelerator.Stream()` 创建两条专用流（`swap_to_device_stream` 负责 H2D、`swap_to_host_stream` 负责异步 D2H），以便与默认计算流并行 Overlap。当从 `torchtitan-ascend` 入口启动时未执行 `FSDPTurbo` 自身的启动脚手架，原生 `torch.accelerator` 上没有 `Stream` 等属性，直接调用会报 `AttributeError`。
+   - **实现机制**：在检测到参数位于 `npu` 且 `torch.accelerator.Stream` 未绑定时，显式调用 `fsdp_turbo.utils.device.set_accelerator_compatible(fallback_module=torch.get_device_module("npu"))`。通过显式传入 `fallback_module` 走无副作用分支，**规避空参调用偷偷触发 `torch_npu.contrib.transfer_to_npu` 全局劫持 CUDA 接口**，既保证 `FSDPTurbo` 建流正常，又守住 `torchtitan-ascend` 的架构底线。
+5. **【后续扩展】多特性共享运行时底座**
+   - 后续排期的 `ActStash`、`OpReplay` 与 `Swap Optimizer` 均依赖底层 HBM↔DDR 异步交换能力，统一收口在 `backend.py` 后，可直接在此协调共享的 `SwapCore / SwapManager` 单例生命周期与退出清理，避免多特性并发启用时重复建流或互相争抢显存/Host 内存池。
 
 ### 3.2 跨模型通用性保障机制（如何避免换模型就重写一遍）
 - **组件级能力（如 Swap Optimizer、融合 CCE Loss）**：`@override` 直接绑定在 TorchTitan 通用的 `OptimizersContainer.Config` / Loss Config 上，**不感知模型名称**。后端仅做通用契约校验（如单原生 `AdamW.Config`、`fused=True`、`moment_dtype="parameter"`），满足契约的任意模型（Qwen3、Qwen3.5、DeepSeek V3/V4、GPT-OSS、Hy4-Flash 等）均可通过 `--override` 零改代码直接启用。
