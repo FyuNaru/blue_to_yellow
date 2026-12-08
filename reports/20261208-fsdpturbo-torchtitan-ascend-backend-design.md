@@ -98,6 +98,22 @@
 - **层结构相关能力（如 Backward 预取、ActStash、OpReplay、Chunk-Batch）**：后端内部**严禁写 `if model == ...` 模型分支**，统一通过 `fnmatch` / `fqns` 通配符匹配模块（TorchTitan 主流模型 decoder 层名已规范为 `layers.*`），匹配不到时立即报错并打印真实模块名样例。
 - **并行引擎级能力（如 Custom FSDP、VP/V-FSDP）**：复用 TorchTitan 标准的 `ParallelDims` / `DeviceMesh` 抽象与 `ParallelismConfig` 子类扩展（对齐 `extensions/hyper_parallel/fsdp/`），不写死特定模型拓扑。
 
+### 3.3 多特性扩展后的主要类与核心函数职责
+
+| 层级 / 模块 | 主要类 / 函数 | 核心职责 |
+|---|---|---|
+| **统一底座**<br>`backend.py` | `FSDPTurboFeature` | 不可变特性名片，记录名称、通道类型、激活路径和说明 |
+| | `FSDPTurboBackend.register_feature()` / `list_features()` | 维护全后端特性目录，防重名注册，供外部统一查询 |
+| | `FSDPTurboBackend.load_symbol()` | 细粒度按需懒加载指定子模块的类，缺失顶层包给安装指引，不整库导入 |
+| | `FSDPTurboBackend.ensure_npu_accelerator()` | 检测 NPU 环境并显式调用 `set_accelerator_compatible(fallback_module=npu)`，补齐流桥接且禁止 `transfer_to_npu` |
+| | `FSDPTurboBackend.build_adamw_swap()` | 用 `inspect.signature` 动态自检版本能力并实例化 `AdamWSwap` |
+| | `FSDPTurboBackend.get_swap_manager()` *(规划)* | 持有全进程唯一的 `SwapManager` 单例，给 `ActStash`/`OpReplay` 分发共享 `SwapCache`（同一条 swap 流 + 同一个 HBM/DDR 预算），并在步末统一驱动 `step_end()` |
+| **通道 A：组件替换**<br>`swap_optimizer.py` *(已落地)* | `fsdp_turbo_swap_optimizer()` | `@override` 工厂函数，用 `derive()` 把原生 `OptimizersContainer.Config` 换成 Swap 版，实现 0 改模型代码 |
+| | `FSDPTurboSwapOptimizersContainer` | 复用 TorchTitan 参数分组逻辑、做前置契约校验、替换为 `AdamWSwap`、挂接 backward 预取 hook、拦截 checkpoint 并提供 `close()` 清理 |
+| **通道 A：组件替换**<br>`cce_loss.py` *(规划)* | `fsdp_turbo_cce_loss()` + `FSDPTurboCCELoss` | `@override` 替换原生 `CrossEntropyLoss.Config`，将 `lm_head` 与交叉熵融合分块计算，省掉大词表 logits 显存 |
+| **通道 B：层包装/Hook**<br>`act_stash.py` / `op_replay.py` *(规划)* | `fsdp_turbo_act_stash()` / `fsdp_turbo_op_replay()` | 按 `fqns` 匹配目标层，挂接 `saved_tensor_hooks` 或重计算上下文，作为租户调用 `backend.get_swap_manager()` 共用底层异步交换池 |
+| **通道 C：并行引擎**<br>`fsdp_parallel.py` *(规划)* | `FSDPTurboParallelismConfig` + `bridge_device_mesh()` + `apply_fsdp_turbo_fully_shard()` | 继承 TorchTitan `ParallelismConfig`（对齐 `extensions/hyper_parallel/fsdp/`），把 TorchTitan `ParallelDims/DeviceMesh` 桥接给 `FSDPTurbo` 的 `fine_grained_fully_shard` |
+
 ---
 
 ## 4. Phase 1 实现详情：Swap Optimizer 统一接入
