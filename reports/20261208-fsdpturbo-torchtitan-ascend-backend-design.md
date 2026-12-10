@@ -74,8 +74,8 @@ classDiagram
         +apply_parallelism(model, mesh)
     }
 
-    class FSDPTurboRuntime {
-        <<FSDPTurbo>>
+    class FSDPTurbo {
+        <<外部依赖>>
         +AdamWSwap
         +Muon
         +SwapManager
@@ -87,7 +87,7 @@ classDiagram
     FSDPTurboOptimizersContainer *-- FSDPTurboAdamWSwapOptions
     FSDPTurboOptimizersContainer ..> FSDPTurboBackend : 获取底层类与公共能力
     FSDPTurboParallelismConfig ..> FSDPTurboBackend : 获取底层类与公共能力
-    FSDPTurboBackend ..> FSDPTurboRuntime : 按需导入与NPU兼容
+    FSDPTurboBackend ..> FSDPTurbo : 按需导入与NPU兼容
 ```
 
 ---
@@ -135,15 +135,34 @@ sequenceDiagram
 
 ---
 
-## 5. 关键步骤与约束说明
+## 5. 核心机制说明（关键问题解答）
 
-1. **怎么打开（全部默认关闭，分两种方式）**：
-   - **能走 `@override` 的组件**（优化器、Loss 等）：支持命令行 `--override` 临时开启，或在启动配方里调用 `enable_fsdp_turbo_xxx(config)`（可自动处理如 `npu_dist_muon` 的 override 冲突）。
-   - **不能走 `@override` 的功能**（并行引擎、重计算联动）：在启动配方里替换配置子类（如 `FSDPTurboParallelismConfig`）或手动调用 `enable_xxx(config)`。
-2. **阶段 1 不导入 `fsdp_turbo`**：任何文件顶部禁止 `import fsdp_turbo`，只在阶段 2 真正走到生效点时通过 `backend.load_symbol()` 按需加载对应子模块；没装包时给出统一的安装提示。
-3. **公共层与特性层彻底解耦**：`backend.py` 不包含任何具体特性的 `build` 逻辑，只提供按需加载、NPU 兼容（严禁触发 `transfer_to_npu`）、版本参数检查与共享 `SwapManager`；后续新增特性只需新增独立适配文件与单测，**无需改动 `backend.py`**。
-4. **阶段 3 训练每步不经过 `backend`**：进入训练循环后直接调用 `FSDPTurbo` 自身实现，没有额外开销；多个显存特性（如 `ActStash` + `OpReplay`）共用 `backend` 管理的同一个 `SwapManager`。
-5. **跨模型约束与边界**：后端代码禁止写 `if model == ...` 分支（层匹配统一用 `fqns`）；开启 Swap 后暂不支持优化器 Checkpoint（需关闭），退出或出错时通过 `close()` 统一移除 Hook 并释放底层资源。
+### Q1：特性怎么打开？不能走 `@override` 的特性怎么接？
+TorchTitan 的配置树里有**两种 `Config`**，所有 FSDPTurbo 特性均**默认关闭、按需开启**：
+- **带 `.build()` 的组件配置（继承 `Configurable.Config`，如优化器、Loss、Attention）**：
+  - 走 `@override` 替换，支持 **命令行 `--override`** 临时开启，或在启动配方里调用 **`enable_fsdp_turbo_xxx(config)`** 固化（可自动替换冲突的 override，如 `npu_dist_muon`）。
+- **不带 `.build()` 的纯参数配置（普通 `@dataclass`，如 `ParallelismConfig`、`ActivationRematConfig`）**：
+  - 不能走 `@override`，由框架各阶段流程直接读取字段。
+  - 接入方式（参考仓内已有的 `HyperParallel`）：**后端侧**在 `torchtitan_ascend/patches/` 对应衔接点一次性加极薄的 `isinstance` 转发 patch（不影响原生路径）；**使用侧**在启动配方里替换配置子类（如 `config.parallelism = FSDPTurboParallelismConfig(...)`）即可生效。
+
+### Q2：`FSDPTurboBackend` 什么时候创建？开多个特性会建多个吗？
+- **什么时候创建**：第一次导入任意特性适配器（执行 `from ..backend import get_backend`）时，创建模块级空单例 `_BACKEND = FSDPTurboBackend()`；不开任何特性时不会创建。
+- **全进程唯一**：无论同时开启多少个特性，调用 `get_backend()` 拿到的都是**同一个实例**，从而保证 NPU 环境兼容只做一次、多个显存特性共用同一个 `SwapManager`。
+- **与具体特性解耦**：`backend.py` 不包含任何具体特性的 `build` 代码，只放通用工具能力（登记、按需加载、NPU 兼容、版本参数检查、共享交换池），后续接新特性**无需改动 `backend.py`**。
+
+### Q3：按需加载具体是怎么分两拍生效的？
+- **第 1 拍（构建/改写 `Config` 树，不导入 `fsdp_turbo`）**：
+  - 命令行传入 `--override '模块路径.函数名={...}'` 后，框架执行 `apply_overrides` 时按最后一个 `.` 拆出模块路径并 `import` 特性文件，触发特性登记、替换 `Config` 节点和参数检查；此时完全不碰 `fsdp_turbo` 和 NPU。
+- **第 2 拍（`Config` 树实际 `.build()` 或并行化生效，首次导入 `fsdp_turbo`）**：
+  - 框架走到具体组件 `.build()`（如 `config.optimizer.build()`、`config.loss.build()`）或模型并行化入口时，特性适配器主动调用 `backend.load_symbol()`，才首次真正导入 `fsdp_turbo` 里对应的具体类，并完成 NPU 兼容（严禁触发 `transfer_to_npu`）和版本检查。
+
+### Q4：每新接入一个特性，实际要新增哪些代码？
+- **能走 `@override` 的特性**：新增 1 个独立特性模块 + 1 个单测文件 + `__init__.py` 补导出（**不动上游 `torchtitan`、不动 `FSDPTurbo`、不动模型代码、不动 `backend.py`**）。
+- **不能走 `@override` 的特性**：除上述文件外，在 `torchtitan_ascend/patches/` 对应衔接点补一层极薄的转发判断。
+
+### Q5：训练热路径开销与当前边界
+- **零额外调度开销**：进入训练循环（阶段 3）后，前向、反向与更新直接调用 `FSDPTurbo` 自身实现，不再经过 `FSDPTurboBackend`。
+- **跨模型与资源边界**：后端禁止写 `if model == ...` 分支（层匹配统一走 `fqns`）；涉及 Hook（如反向预取）时保存句柄并在 `close()` 中统一 `handle.remove()` 清理；开启 Swap 后暂不支持优化器 Checkpoint（需关闭）。
 
 ```bash
 # 启用示例 1：命令行按需开启（不改任何配方）
